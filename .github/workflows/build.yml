@@ -1,0 +1,1137 @@
+name: Build Jarvis APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create Jarvis project files
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'JARVIS_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.divyansh.jarvis"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.divyansh.jarvis"
+                  minSdk = 30
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          JARVIS_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'JARVIS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.READ_CONTACTS" />
+              <uses-permission android:name="android.permission.CALL_PHONE" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.SEND_SMS" />
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+
+              <queries>
+                  <intent><action android:name="android.speech.RecognitionService" /></intent>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+              </queries>
+
+              <application
+                  android:label="Jarvis"
+                  android:icon="@android:drawable/ic_btn_speak_now"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".JarvisService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+
+                  <service
+                      android:name=".JarvisAccess"
+                      android:exported="true"
+                      android:label="Jarvis"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          JARVIS_EOF
+          mkdir -p app/src/main/java/com/divyansh/jarvis
+          cat > app/src/main/java/com/divyansh/jarvis/Actions.kt <<'JARVIS_EOF'
+          package com.divyansh.jarvis
+
+          import android.content.Context
+          import android.content.Intent
+          import android.hardware.camera2.CameraManager
+          import android.media.AudioManager
+          import android.net.Uri
+          import android.provider.AlarmClock
+          import android.provider.ContactsContract
+          import android.provider.Settings
+          import android.telephony.SmsManager
+
+          object Actions {
+              private fun start(ctx: Context, i: Intent) {
+                  i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  ctx.startActivity(i)
+              }
+
+              private fun acc() = JarvisAccess.inst
+
+              fun findPkg(ctx: Context, name: String): Pair<String, String>? {
+                  val pm = ctx.packageManager
+                  val q = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val apps = pm.queryIntentActivities(q, 0)
+                  val n = name.lowercase().trim()
+                  if (n.isEmpty()) return null
+                  val m = apps.firstOrNull { it.loadLabel(pm).toString().lowercase() == n }
+                      ?: apps.firstOrNull { it.loadLabel(pm).toString().lowercase().contains(n) }
+                  return m?.let { Pair(it.activityInfo.packageName, it.loadLabel(pm).toString()) }
+              }
+
+              fun openApp(ctx: Context, name: String): Boolean {
+                  val p = findPkg(ctx, name) ?: return false
+                  val li = ctx.packageManager.getLaunchIntentForPackage(p.first) ?: return false
+                  start(ctx, li)
+                  return true
+              }
+
+              fun uninstall(ctx: Context, name: String): Boolean {
+                  val p = findPkg(ctx, name) ?: return false
+                  start(ctx, Intent(Intent.ACTION_DELETE, Uri.parse("package:" + p.first)))
+                  for (k in 0 until 5) {
+                      Thread.sleep(800)
+                      if (acc()?.clickExact("Uninstall", "OK", "ठीक है", "अनइंस्टॉल करें") == true) break
+                  }
+                  return true
+              }
+
+              fun number(ctx: Context, name: String): String? {
+                  val c = ctx.contentResolver.query(
+                      ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                      arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                      ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME + " LIKE ?",
+                      arrayOf("%" + name.trim() + "%"),
+                      null
+                  ) ?: return null
+                  c.use { if (it.moveToFirst()) return it.getString(0) }
+                  return null
+              }
+
+              fun call(ctx: Context, name: String): Boolean {
+                  val num = number(ctx, name) ?: return false
+                  start(ctx, Intent(Intent.ACTION_CALL, Uri.parse("tel:" + Uri.encode(num))))
+                  return true
+              }
+
+              fun sms(ctx: Context, name: String, text: String): Boolean {
+                  val num = number(ctx, name) ?: return false
+                  val sm = ctx.getSystemService(SmsManager::class.java)
+                  sm.sendMultipartTextMessage(num, null, sm.divideMessage(text), null, null)
+                  return true
+              }
+
+              fun whatsapp(ctx: Context, name: String, text: String): Boolean {
+                  val num = number(ctx, name) ?: return false
+                  val digits = num.filter { it.isDigit() }
+                  val full = if (digits.length == 10) "91$digits" else digits
+                  val i = Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$full?text=" + Uri.encode(text)))
+                  i.setPackage("com.whatsapp")
+                  start(ctx, i)
+                  for (k in 0 until 6) {
+                      Thread.sleep(1000)
+                      if (acc()?.clickExact("Send", "भेजें") == true) break
+                  }
+                  return true
+              }
+
+              fun youtube(ctx: Context, query: String, n: Int) {
+                  val i = Intent(Intent.ACTION_SEARCH)
+                  i.setPackage("com.google.android.youtube")
+                  i.putExtra("query", query)
+                  start(ctx, i)
+                  if (n > 0) {
+                      for (k in 0 until 10) {
+                          Thread.sleep(1200)
+                          if (acc()?.clickNthVideo(n) == true) break
+                      }
+                  }
+              }
+
+              fun googleSearch(ctx: Context, q: String) {
+                  start(ctx, Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(q))))
+              }
+
+              fun navigate(ctx: Context, place: String) {
+                  val i = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=" + Uri.encode(place)))
+                  i.setPackage("com.google.android.apps.maps")
+                  start(ctx, i)
+              }
+
+              /** kind: wifi, data, bluetooth, airplane. desired: true=on, false=off, null=toggle. Returns new state or null. */
+              fun toggle(ctx: Context, kind: String, desired: Boolean?): Boolean? {
+                  val intent: Intent
+                  val label: String
+                  var panel = false
+                  when (kind) {
+                      "bluetooth" -> { intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS); label = "bluetooth" }
+                      "airplane" -> { intent = Intent(Settings.ACTION_AIRPLANE_MODE_SETTINGS); label = "airplane" }
+                      "data" -> { intent = Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY); label = "mobile data"; panel = true }
+                      else -> { intent = Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY); label = "wi-fi"; panel = true }
+                  }
+                  start(ctx, intent)
+                  var result: Boolean? = null
+                  for (k in 0 until 8) {
+                      Thread.sleep(700)
+                      result = acc()?.setSwitch(label, desired)
+                      if (result != null) break
+                  }
+                  Thread.sleep(600)
+                  if (panel || result != null) acc()?.back()
+                  return result
+              }
+
+              fun alarm(ctx: Context, hour: Int, min: Int) {
+                  val i = Intent(AlarmClock.ACTION_SET_ALARM)
+                  i.putExtra(AlarmClock.EXTRA_HOUR, hour)
+                  i.putExtra(AlarmClock.EXTRA_MINUTES, min)
+                  i.putExtra(AlarmClock.EXTRA_MESSAGE, "Jarvis")
+                  i.putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                  start(ctx, i)
+              }
+
+              fun timer(ctx: Context, seconds: Int) {
+                  val i = Intent(AlarmClock.ACTION_SET_TIMER)
+                  i.putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+                  i.putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                  start(ctx, i)
+              }
+
+              fun torch(ctx: Context, on: Boolean) {
+                  val cm = ctx.getSystemService(CameraManager::class.java)
+                  cm.setTorchMode(cm.cameraIdList[0], on)
+              }
+
+              fun volume(ctx: Context, up: Boolean) {
+                  val am = ctx.getSystemService(AudioManager::class.java)
+                  am.adjustStreamVolume(
+                      AudioManager.STREAM_MUSIC,
+                      if (up) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
+                      AudioManager.FLAG_SHOW_UI
+                  )
+              }
+
+              private fun onOff(a: String): Boolean? = when (a.lowercase()) {
+                  "on" -> true
+                  "off" -> false
+                  else -> null
+              }
+
+              fun dispatch(ctx: Context, t: String, a: String, b: String) {
+                  when (t) {
+                      "open_app" -> openApp(ctx, a)
+                      "uninstall" -> uninstall(ctx, a)
+                      "call" -> call(ctx, a)
+                      "sms" -> sms(ctx, a, b)
+                      "whatsapp" -> whatsapp(ctx, a, b)
+                      "youtube" -> youtube(ctx, a, b.toIntOrNull() ?: 0)
+                      "type" -> acc()?.typeText(a)
+                      "click" -> acc()?.clickText(a)
+                      "torch" -> torch(ctx, a != "off")
+                      "wifi", "internet" -> toggle(ctx, "wifi", onOff(a))
+                      "data" -> toggle(ctx, "data", onOff(a))
+                      "bluetooth" -> toggle(ctx, "bluetooth", onOff(a))
+                      "airplane" -> toggle(ctx, "airplane", onOff(a))
+                      "alarm" -> {
+                          val p = a.split(":")
+                          alarm(ctx, p[0].trim().toIntOrNull() ?: 7, p.getOrNull(1)?.trim()?.toIntOrNull() ?: 0)
+                      }
+                      "timer" -> timer(ctx, a.trim().toIntOrNull() ?: 60)
+                      "screenshot" -> acc()?.screenshot()
+                      "lock" -> acc()?.lockScreen()
+                      "notifications" -> acc()?.notifications()
+                      "navigate" -> navigate(ctx, a)
+                      "back" -> acc()?.back()
+                      "home" -> acc()?.home()
+                      "recents" -> acc()?.recents()
+                      "volume" -> volume(ctx, a != "down")
+                      "search" -> googleSearch(ctx, a)
+                      "wait" -> Thread.sleep(1500)
+                  }
+              }
+          }
+          JARVIS_EOF
+          mkdir -p app/src/main/java/com/divyansh/jarvis
+          cat > app/src/main/java/com/divyansh/jarvis/Agent.kt <<'JARVIS_EOF'
+          package com.divyansh.jarvis
+
+          import android.content.Context
+
+          object Agent {
+              private const val SYS = """You control an Android phone by reading the screen. You get a goal, the steps already done, and the current screen as lines: number | label | flags.
+          Reply ONLY with JSON for ONE next step: {"done":false,"say":"","t":"click","a":"3","b":""}.
+          t is one of: click(a=item number), type(a=item number of the text field, b=text to type), enter(), scroll(a=down or up), back(), home(), open_app(a=app name), wait().
+          When the goal is finished or impossible, set done=true and put a short spoken summary in say, in the same language as the goal.
+          Never enter passwords, OTPs or card details and never make payments: set done=true and say the user must do it."""
+
+              fun run(ctx: Context, goal: String, hi: Boolean): String {
+                  val acc = JarvisAccess.inst
+                      ?: return if (hi) "पहले Accessibility चालू कीजिए" else "Please turn on Accessibility for Jarvis first"
+                  val key = Router.key(ctx)
+                  val hist = StringBuilder()
+                  for (step in 0 until 10) {
+                      Thread.sleep(1300)
+                      val screen = acc.dumpScreen()
+                      val prompt = "Goal: $goal\nSteps done so far:\n$hist\nScreen now:\n$screen"
+                      val j = Gemini.ask(key, SYS, prompt)
+                      if (j.optBoolean("done")) return j.optString("say", "")
+                      val t = j.optString("t")
+                      val a = j.optString("a")
+                      val b = j.optString("b")
+                      hist.append(step).append(". ").append(t).append(' ').append(a).append(' ').append(b).append('\n')
+                      when (t) {
+                          "click" -> acc.clickIndex(a.toIntOrNull() ?: -1)
+                          "type" -> acc.typeIndex(a.toIntOrNull() ?: -1, b)
+                          "enter" -> acc.enter()
+                          "scroll" -> acc.scroll(a != "up")
+                          "back" -> acc.back()
+                          "home" -> acc.home()
+                          "open_app" -> Actions.openApp(ctx, a)
+                          "wait" -> Thread.sleep(1500)
+                      }
+                  }
+                  return if (hi) "मैं इतना ही कर पाया" else "I did as much as I could"
+              }
+          }
+          JARVIS_EOF
+          mkdir -p app/src/main/java/com/divyansh/jarvis
+          cat > app/src/main/java/com/divyansh/jarvis/Gemini.kt <<'JARVIS_EOF'
+          package com.divyansh.jarvis
+
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          object Gemini {
+              fun ask(key: String, sys: String, prompt: String): JSONObject {
+                  val url = URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$key")
+                  val c = url.openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"
+                  c.connectTimeout = 8000
+                  c.readTimeout = 25000
+                  c.doOutput = true
+                  c.setRequestProperty("Content-Type", "application/json")
+                  val body = JSONObject()
+                      .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sys))))
+                      .put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt)))))
+                      .put("generationConfig", JSONObject().put("responseMimeType", "application/json"))
+                  c.outputStream.use { it.write(body.toString().toByteArray()) }
+                  val code = c.responseCode
+                  if (code !in 200..299) throw Exception("Gemini error $code")
+                  val resp = c.inputStream.bufferedReader().readText()
+                  var txt = JSONObject(resp).getJSONArray("candidates").getJSONObject(0)
+                      .getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text")
+                  txt = txt.replace("```json", "").replace("```", "").trim()
+                  return JSONObject(txt)
+              }
+          }
+          JARVIS_EOF
+          mkdir -p app/src/main/java/com/divyansh/jarvis
+          cat > app/src/main/java/com/divyansh/jarvis/JarvisAccess.kt <<'JARVIS_EOF'
+          package com.divyansh.jarvis
+
+          import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.GestureDescription
+          import android.content.Intent
+          import android.graphics.Path
+          import android.graphics.Rect
+          import android.os.Bundle
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+
+          class JarvisAccess : AccessibilityService() {
+              companion object {
+                  @Volatile
+                  var inst: JarvisAccess? = null
+              }
+
+              private var snap: List<AccessibilityNodeInfo> = emptyList()
+
+              override fun onServiceConnected() { inst = this }
+              override fun onUnbind(intent: Intent?): Boolean { inst = null; return super.onUnbind(intent) }
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              private fun allNodes(): List<AccessibilityNodeInfo> {
+                  val out = ArrayList<AccessibilityNodeInfo>()
+                  val root = rootInActiveWindow ?: return out
+                  val q = ArrayDeque<AccessibilityNodeInfo>()
+                  q.add(root)
+                  while (q.isNotEmpty()) {
+                      val n = q.removeFirst()
+                      out.add(n)
+                      for (i in 0 until n.childCount) {
+                          n.getChild(i)?.let { q.add(it) }
+                      }
+                  }
+                  return out
+              }
+
+              private fun label(n: AccessibilityNodeInfo): String =
+                  (n.text?.toString() ?: n.contentDescription?.toString() ?: "").trim()
+
+              private fun bounds(n: AccessibilityNodeInfo): Rect {
+                  val r = Rect()
+                  n.getBoundsInScreen(r)
+                  return r
+              }
+
+              fun tapAt(x: Float, y: Float): Boolean {
+                  val p = Path()
+                  p.moveTo(x, y)
+                  val g = GestureDescription.Builder()
+                      .addStroke(GestureDescription.StrokeDescription(p, 0, 80))
+                      .build()
+                  return dispatchGesture(g, null, null)
+              }
+
+              private fun clickNode(n: AccessibilityNodeInfo): Boolean {
+                  var c: AccessibilityNodeInfo? = n
+                  while (c != null) {
+                      if (c.isClickable && c.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+                      c = c.parent
+                  }
+                  val r = bounds(n)
+                  return tapAt(r.centerX().toFloat(), r.centerY().toFloat())
+              }
+
+              fun clickText(t: String): Boolean {
+                  val l = t.lowercase().trim()
+                  for (n in allNodes()) {
+                      val s = label(n).lowercase()
+                      if (s.isNotEmpty() && s.contains(l) && clickNode(n)) return true
+                  }
+                  return false
+              }
+
+              fun clickExact(vararg labels: String): Boolean {
+                  for (n in allNodes()) {
+                      val s = label(n)
+                      if (labels.any { it.equals(s, ignoreCase = true) } && clickNode(n)) return true
+                  }
+                  return false
+              }
+
+              // ---- switches (Wi-Fi, Bluetooth, mobile data, airplane)
+              private fun switchNear(lbl: String): AccessibilityNodeInfo? {
+                  val nodes = allNodes()
+                  val l = lbl.lowercase()
+                  val sws = nodes.filter { it.isCheckable && it.isVisibleToUser }
+                  if (sws.isEmpty()) return null
+                  sws.firstOrNull { label(it).lowercase().contains(l) }?.let { return it }
+                  val lab = nodes.firstOrNull { !it.isCheckable && label(it).lowercase().contains(l) } ?: return sws.first()
+                  val cy = bounds(lab).centerY()
+                  return sws.minByOrNull { Math.abs(bounds(it).centerY() - cy) }
+              }
+
+              /** Returns the new state (true=on) or null if no switch was found. */
+              fun setSwitch(lbl: String, desired: Boolean?): Boolean? {
+                  val sw = switchNear(lbl) ?: return null
+                  val now = sw.isChecked
+                  if (desired == null || now != desired) clickNode(sw)
+                  return desired ?: !now
+              }
+
+              // ---- YouTube results
+              fun clickNthVideo(n: Int): Boolean {
+                  val nodes = allNodes()
+                  var vids = nodes.filter { (it.contentDescription?.toString() ?: "").lowercase().contains("play video") }
+                  if (vids.isEmpty()) {
+                      vids = nodes.filter {
+                          val d = (it.contentDescription?.toString() ?: "").lowercase()
+                          it.isClickable && d.length > 25 && (d.contains(" minutes") || d.contains(" seconds"))
+                      }
+                  }
+                  val withTop = vids.map { Pair(bounds(it).top, it) }.sortedBy { it.first }
+                  val uniq = ArrayList<Pair<Int, AccessibilityNodeInfo>>()
+                  for (p in withTop) {
+                      if (uniq.none { Math.abs(it.first - p.first) < 40 }) uniq.add(p)
+                  }
+                  if (uniq.size >= n) return clickNode(uniq[n - 1].second)
+                  return false
+              }
+
+              // ---- screen reading for the Agent
+              fun dumpScreen(): String {
+                  val items = allNodes()
+                      .filter { it.isVisibleToUser && (label(it).isNotEmpty() || it.isClickable || it.isEditable) }
+                      .map { Pair(bounds(it), it) }
+                      .sortedWith(compareBy<Pair<Rect, AccessibilityNodeInfo>>({ it.first.top / 30 }, { it.first.left }))
+                      .map { it.second }
+                      .take(70)
+                  snap = items
+                  val sb = StringBuilder()
+                  sb.append("app: ").append(rootInActiveWindow?.packageName ?: "?").append('\n')
+                  items.forEachIndexed { i, n ->
+                      val fl = StringBuilder()
+                      if (n.isClickable) fl.append("click ")
+                      if (n.isEditable) fl.append("edit ")
+                      if (n.isCheckable) fl.append(if (n.isChecked) "on " else "off ")
+                      if (n.isScrollable) fl.append("scroll ")
+                      sb.append(i).append(" | ").append(label(n).take(60)).append(" | ").append(fl.toString().trim()).append('\n')
+                  }
+                  return sb.toString()
+              }
+
+              fun clickIndex(i: Int): Boolean = snap.getOrNull(i)?.let { clickNode(it) } ?: false
+
+              private fun setText(f: AccessibilityNodeInfo, text: String): Boolean {
+                  val b = Bundle()
+                  b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                  return f.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b)
+              }
+
+              fun typeIndex(i: Int, text: String): Boolean {
+                  val n = snap.getOrNull(i)
+                  if (n != null) {
+                      n.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                      return setText(n, text)
+                  }
+                  return typeText(text)
+              }
+
+              fun typeText(text: String): Boolean {
+                  val f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                      ?: allNodes().firstOrNull { it.isEditable }
+                      ?: return false
+                  val old = if (f.isShowingHintText) "" else (f.text?.toString() ?: "")
+                  return setText(f, old + text)
+              }
+
+              fun enter(): Boolean {
+                  val f = findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
+                  return f.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+              }
+
+              fun scroll(down: Boolean): Boolean {
+                  val n = allNodes().firstOrNull { it.isScrollable } ?: return false
+                  return n.performAction(
+                      if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+                  )
+              }
+
+              fun back() = performGlobalAction(GLOBAL_ACTION_BACK)
+              fun home() = performGlobalAction(GLOBAL_ACTION_HOME)
+              fun recents() = performGlobalAction(GLOBAL_ACTION_RECENTS)
+              fun screenshot() = performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+              fun lockScreen() = performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN)
+              fun notifications() = performGlobalAction(GLOBAL_ACTION_NOTIFICATIONS)
+          }
+          JARVIS_EOF
+          mkdir -p app/src/main/java/com/divyansh/jarvis
+          cat > app/src/main/java/com/divyansh/jarvis/JarvisService.kt <<'JARVIS_EOF'
+          package com.divyansh.jarvis
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import java.util.Locale
+
+          class JarvisService : Service() {
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+              private var sr: SpeechRecognizer? = null
+              private val h = Handler(Looper.getMainLooper())
+              private var awaiting = false
+              private var running = true
+              private var preferOffline = true
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("jarvis", "Jarvis", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "jarvis")
+                      .setContentTitle("Jarvis is listening")
+                      .setContentText("Say: Siri / सिरी")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .build()
+                  startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+
+                  tts = TextToSpeech(this) { status ->
+                      ttsReady = status == TextToSpeech.SUCCESS
+                      tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                          override fun onStart(utteranceId: String?) {}
+                          override fun onDone(utteranceId: String?) { h.post { listen() } }
+                          override fun onError(utteranceId: String?) { h.post { listen() } }
+                      })
+                      h.post { listen() }
+                  }
+              }
+
+              companion object {
+                  fun hasKey(ctx: android.content.Context): Boolean =
+                      !(ctx.getSharedPreferences("jarvis", android.content.Context.MODE_PRIVATE).getString("key", "") ?: "").isBlank()
+              }
+
+              private fun lev(a: String, b: String): Int {
+                  val d = Array(a.length + 1) { IntArray(b.length + 1) }
+                  for (i in 0..a.length) d[i][0] = i
+                  for (j in 0..b.length) d[0][j] = j
+                  for (i in 1..a.length) for (j in 1..b.length) {
+                      val c = if (a[i - 1] == b[j - 1]) 0 else 1
+                      d[i][j] = minOf(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + c)
+                  }
+                  return d[a.length][b.length]
+              }
+
+              private fun isWake(w: String): Boolean {
+                  if (w.isEmpty()) return false
+                  if (w.all { it.code < 128 }) {
+                      return w == "siri" || w == "jarvis" || (w.length >= 4 && (lev(w, "siri") <= 1 || lev(w, "jarvis") <= 1))
+                  }
+                  val dev = w.length in 3..5 && w.contains('र') &&
+                      (w.startsWith("सि") || w.startsWith("सी") || w.startsWith("शि") || w.startsWith("से")) &&
+                      (w.endsWith("री") || w.endsWith("रि") || w.endsWith("ी"))
+                  return dev || w == "जार्विस" || w == "जार्विश"
+              }
+
+              /** Returns the end index of the wake word in low, or -1. */
+              private fun wakeEnd(low: String): Int {
+                  for (m in Regex("\\S+").findAll(low)) {
+                      val w = m.value.trim(',', '.', '!', '?', '।')
+                      if (isWake(w)) return m.range.last + 1
+                  }
+                  return -1
+              }
+
+              private fun isHindi(s: String) = s.any { it in '\u0900'..'\u097F' }
+
+              private fun speak(text: String) {
+                  if (!ttsReady || text.isBlank()) { listen(); return }
+                  tts?.language = Locale.forLanguageTag(if (isHindi(text)) "hi-IN" else "en-IN")
+                  tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u")
+              }
+
+              private fun listen() {
+                  if (!running) return
+                  try { sr?.destroy() } catch (e: Exception) {}
+                  val useOffline = preferOffline && Build.VERSION.SDK_INT >= 33 &&
+                      SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
+                  val r = if (useOffline) SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+                  else SpeechRecognizer.createSpeechRecognizer(this)
+                  sr = r
+                  r.setRecognitionListener(object : RecognitionListener {
+                      override fun onReadyForSpeech(params: Bundle?) {}
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(rmsdB: Float) {}
+                      override fun onBufferReceived(buffer: ByteArray?) {}
+                      override fun onEndOfSpeech() {}
+                      override fun onPartialResults(partialResults: Bundle?) {}
+                      override fun onEvent(eventType: Int, params: Bundle?) {}
+                      override fun onError(error: Int) {
+                          if (error == 12 || error == 13) preferOffline = false
+                          val d = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 1000L else 250L
+                          h.postDelayed({ listen() }, d)
+                      }
+                      override fun onResults(results: Bundle?) {
+                          val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) ?: arrayListOf()
+                          handle(list)
+                      }
+                  })
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+                  i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+                  if (useOffline) i.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                  r.startListening(i)
+              }
+
+              private fun handle(list: List<String>) {
+                  if (list.isEmpty()) { listen(); return }
+                  if (awaiting) {
+                      awaiting = false
+                      execute(list[0])
+                      return
+                  }
+                  for (t in list) {
+                      val low = t.lowercase()
+                      val end = wakeEnd(low)
+                      if (end >= 0) {
+                          val rest = low.substring(end).trim(' ', ',', '.', '।')
+                          if (rest.length > 1) {
+                              execute(rest)
+                          } else {
+                              awaiting = true
+                              speak(if (isHindi(t)) "जी, बोलिए" else "Yes?")
+                          }
+                          return
+                      }
+                  }
+                  listen()
+              }
+
+              private fun execute(cmd: String) {
+                  Thread {
+                      val reply = try { Router.process(this, cmd) } catch (e: Exception) { "Error: " + e.message }
+                      h.post { speak(reply) }
+                  }.start()
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  try { sr?.destroy() } catch (e: Exception) {}
+                  tts?.shutdown()
+                  super.onDestroy()
+              }
+          }
+          JARVIS_EOF
+          mkdir -p app/src/main/java/com/divyansh/jarvis
+          cat > app/src/main/java/com/divyansh/jarvis/MainActivity.kt <<'JARVIS_EOF'
+          package com.divyansh.jarvis
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val sp = getSharedPreferences("jarvis", MODE_PRIVATE)
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(40, 80, 40, 40)
+
+                  val title = TextView(this)
+                  title.text = "Jarvis  (bolo: Siri / सिरी)"
+                  title.textSize = 22f
+                  root.addView(title)
+
+                  val key = EditText(this)
+                  key.hint = "Gemini API key (optional)"
+                  key.setText(sp.getString("key", ""))
+                  key.setSingleLine(true)
+                  root.addView(key)
+
+                  fun btn(label: String, action: () -> Unit) {
+                      val b = Button(this)
+                      b.text = label
+                      b.setOnClickListener { action() }
+                      root.addView(b)
+                  }
+
+                  btn("Save key") {
+                      sp.edit().putString("key", key.text.toString().trim()).apply()
+                      Toast.makeText(this, "Saved", Toast.LENGTH_SHORT).show()
+                  }
+                  btn("1. Allow mic, contacts, calls, SMS, notifications") {
+                      requestPermissions(
+                          arrayOf(
+                              Manifest.permission.RECORD_AUDIO,
+                              Manifest.permission.READ_CONTACTS,
+                              Manifest.permission.CALL_PHONE,
+                              Manifest.permission.SEND_SMS,
+                              Manifest.permission.POST_NOTIFICATIONS
+                          ), 1
+                      )
+                  }
+                  btn("2. Allow display over other apps") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  }
+                  btn("3. Turn on Accessibility for Jarvis") {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  }
+                  btn("4. START Jarvis") {
+                      startForegroundService(Intent(this, JarvisService::class.java))
+                  }
+                  btn("Stop Jarvis") {
+                      stopService(Intent(this, JarvisService::class.java))
+                  }
+
+                  val sv = ScrollView(this)
+                  sv.addView(root)
+                  setContentView(sv)
+              }
+          }
+          JARVIS_EOF
+          mkdir -p app/src/main/java/com/divyansh/jarvis
+          cat > app/src/main/java/com/divyansh/jarvis/Router.kt <<'JARVIS_EOF'
+          package com.divyansh.jarvis
+
+          import android.content.Context
+          import org.json.JSONArray
+          import java.util.Calendar
+
+          object Router {
+              private const val SYS = """You are the brain of Jarvis, an Android phone assistant. Reply ONLY with JSON: {"say":"short spoken reply in the SAME language and script as the user's command","actions":[{"t":"type","a":"arg1","b":"arg2"}]}.
+          Action types (t): open_app(a=app name), uninstall(a=app name), call(a=contact name), sms(a=contact name, b=message text in the user's language), whatsapp(a=contact name, b=message text in the user's language), youtube(a=search query, b=video number 1 to 3, or 0 to only search), type(a=text to type into the focused field), click(a=visible text to tap), torch(a=on or off), wifi(a=on or off), data(a=on or off), bluetooth(a=on or off), airplane(a=on or off), alarm(a=HH:MM in 24 hour time), timer(a=seconds), screenshot(), lock(), notifications(), navigate(a=place), back(), home(), recents(), volume(a=up or down), search(a=google query), wait(), agent(a=the goal written in English).
+          Use agent for any task inside another app that needs reading the screen and several taps (for example: search in Instagram, change a setting, reply to a chat). Use other actions when one fits.
+          Use actions only when the user wants the phone to do something. For questions, answer in say and return an empty actions list. Keep say under 25 words."""
+
+              private val alias = mapOf(
+                  "व्हाट्सएप" to "whatsapp", "व्हाट्सऐप" to "whatsapp", "वॉट्सएप" to "whatsapp",
+                  "यूट्यूब" to "youtube", "यू ट्यूब" to "youtube", "इंस्टाग्राम" to "instagram",
+                  "क्रोम" to "chrome", "कैमरा" to "camera", "सेटिंग" to "settings", "गैलरी" to "gallery",
+                  "फोन" to "phone", "मैप" to "maps", "जीमेल" to "gmail", "टेलीग्राम" to "telegram",
+                  "फेसबुक" to "facebook", "कैलकुलेटर" to "calculator", "घड़ी" to "clock",
+                  "स्नैपचैट" to "snapchat", "स्पॉटिफाई" to "spotify"
+              )
+
+              private val stop = setOf(
+                  "open", "launch", "start", "uninstall", "delete", "remove", "app", "the", "please", "kholo", "khol",
+                  "do", "kar", "karo", "ओपन", "खोलो", "खोल", "खोलिए", "चालू", "करो", "कर", "दो", "अनइंस्टॉल",
+                  "डिलीट", "हटाओ", "हटा", "ऐप", "एप", "एप्प", "को", "सिरी", "सीरी", "siri", "on", "पर"
+              )
+
+              private val ytStop = setOf(
+                  "youtube", "यूट्यूब", "यू", "ट्यूब", "on", "पर", "open", "ओपन", "search", "सर्च", "for", "and", "और",
+                  "then", "play", "प्ले", "video", "वीडियो", "वीडियोज", "करो", "कर", "खोलो", "चलाओ", "की", "का", "के",
+                  "में", "first", "second", "third", "1st", "2nd", "3rd", "पहला", "पहली", "पहले", "दूसरा", "दूसरी",
+                  "तीसरा", "तीसरी", "number", "नंबर", "वाला", "1", "2", "3", "खोज", "ढूंढो", "the", "a"
+              )
+
+              private fun has(s: String, vararg w: String) = w.any { s.contains(it) }
+
+              fun key(ctx: Context): String =
+                  ctx.getSharedPreferences("jarvis", Context.MODE_PRIVATE).getString("key", "") ?: ""
+
+              private fun appName(s: String): String {
+                  val words = s.split(" ", ",", ".").filter { it.isNotBlank() && it !in stop }
+                  val joined = words.joinToString(" ")
+                  return alias.entries.firstOrNull { joined.contains(it.key) }?.value ?: joined
+              }
+
+              private fun afterWords(s: String, vararg drop: String): String =
+                  s.split(" ").filter { it.isNotBlank() && it !in drop }.joinToString(" ")
+
+              fun process(ctx: Context, raw: String): String {
+                  val hi = raw.any { it in '\u0900'..'\u097F' }
+                  fun t(h: String, e: String) = if (hi) h else e
+                  val s = raw.lowercase().trim()
+                  val tokens = s.split(" ", ",", ".").filter { it.isNotBlank() }
+                  val needAcc = t("पहले Accessibility चालू कीजिए", "Please turn on Accessibility for Jarvis first")
+                  val noAcc = JarvisAccess.inst == null
+                  val done = t("हो गया", "Done")
+
+                  val wa = has(s, "whatsapp", "व्हाट्सएप", "व्हाट्सऐप", "वॉट्सएप")
+                  val sms = has(s, "sms", "एसएमएस", "text message")
+                  val msg = has(s, "message", "msg", "मैसेज", "भेज", "send", "text", "बोल")
+                  if ((wa || sms) && msg) return ai(ctx, raw, hi)
+
+                  if (has(s, "torch", "flashlight", "टॉर्च", "फ्लैश")) {
+                      val on = !has(s, "off", "बंद", "band")
+                      Actions.torch(ctx, on)
+                      return t(if (on) "टॉर्च चालू" else "टॉर्च बंद", if (on) "Torch on" else "Torch off")
+                  }
+
+                  // Wi-Fi / data / Bluetooth / airplane
+                  val searching = has(s, "search", "सर्च", "खोज", "google", "गूगल", "youtube", "यूट्यूब")
+                  val kind = when {
+                      has(s, "bluetooth", "ब्लूटूथ", "ब्लू टूथ") -> "bluetooth"
+                      has(s, "airplane", "flight mode", "एयरप्लेन", "फ्लाइट मोड") -> "airplane"
+                      has(s, "mobile data", "मोबाइल डेटा") -> "data"
+                      has(s, "wifi", "wi-fi", "वाईफाई", "वाई-फाई", "वाई फाई", "internet", "इंटरनेट") -> "wifi"
+                      else -> null
+                  }
+                  if (kind != null && !searching) {
+                      val off = tokens.any { it == "off" || it == "band" } || has(s, "बंद")
+                      val on = tokens.any { it == "on" || it == "chalu" || it == "चालू" || it == "चालु" }
+                      val desired: Boolean? = if (off) false else if (on) true else null
+                      if (desired != null || has(s, "toggle", "turn", "switch", "कर दो", "करो")) {
+                          if (noAcc) return needAcc
+                          val name = when (kind) {
+                              "bluetooth" -> "Bluetooth"
+                              "airplane" -> t("एयरप्लेन मोड", "Airplane mode")
+                              "data" -> t("मोबाइल डेटा", "Mobile data")
+                              else -> t("वाईफाई", "Wi-Fi")
+                          }
+                          val st = Actions.toggle(ctx, kind, desired)
+                          return when (st) {
+                              null -> t("$name का स्विच नहीं मिला", "Could not find the $name switch")
+                              true -> t("$name चालू", "$name on")
+                              false -> t("$name बंद", "$name off")
+                          }
+                      }
+                  }
+
+                  if (has(s, "screenshot", "स्क्रीनशॉट", "स्क्रीन शॉट")) {
+                      if (noAcc) return needAcc
+                      JarvisAccess.inst?.screenshot(); return done
+                  }
+                  if (has(s, "lock the phone", "lock screen", "lock my phone", "फोन लॉक", "स्क्रीन लॉक")) {
+                      if (noAcc) return needAcc
+                      JarvisAccess.inst?.lockScreen(); return done
+                  }
+                  if (has(s, "notification", "नोटिफिकेशन") && has(s, "open", "show", "खोल", "दिखा")) {
+                      if (noAcc) return needAcc
+                      JarvisAccess.inst?.notifications(); return done
+                  }
+
+                  if (has(s, "alarm", "अलार्म")) {
+                      val m = Regex("(\\d{1,2})(?:[:.](\\d{2}))?").find(s)
+                      if (m != null) {
+                          var h = m.groupValues[1].toInt()
+                          val min = m.groupValues[2].toIntOrNull() ?: 0
+                          val pm = has(s, "pm", "शाम", "रात", "दोपहर")
+                          val am = "am" in tokens || has(s, "सुबह")
+                          if (pm && h < 12) h += 12
+                          if (am && h == 12) h = 0
+                          if (h in 0..23) {
+                              Actions.alarm(ctx, h, min)
+                              return t("अलार्म $h बजकर $min मिनट पर लगा दिया", "Alarm set for $h:" + min.toString().padStart(2, '0'))
+                          }
+                      }
+                      return ai(ctx, raw, hi)
+                  }
+                  if (has(s, "timer", "टाइमर")) {
+                      val m = Regex("(\\d+)\\s*(hour|hr|घंटे|घंटा|minute|min|मिनट|second|sec|सेकंड|सेकेंड)").find(s)
+                      if (m != null) {
+                          val n = m.groupValues[1].toInt()
+                          val u = m.groupValues[2]
+                          val secs = when {
+                              u.startsWith("h") || u.startsWith("घंट") -> n * 3600
+                              u.startsWith("m") || u.startsWith("मिनट") -> n * 60
+                              else -> n
+                          }
+                          Actions.timer(ctx, secs)
+                          return t("टाइमर लगा दिया", "Timer started")
+                      }
+                      return ai(ctx, raw, hi)
+                  }
+
+                  if (has(s, "go back", "पीछे जाओ", "वापस जाओ")) {
+                      if (noAcc) return needAcc
+                      JarvisAccess.inst?.back(); return t("ठीक है", "Done")
+                  }
+                  if (has(s, "home screen", "go home", "होम")) {
+                      if (noAcc) return needAcc
+                      JarvisAccess.inst?.home(); return t("ठीक है", "Done")
+                  }
+                  if (has(s, "recent", "रीसेंट")) {
+                      if (noAcc) return needAcc
+                      JarvisAccess.inst?.recents(); return t("ठीक है", "Done")
+                  }
+                  if (has(s, "scroll down", "नीचे स्क्रॉल", "स्क्रॉल डाउन")) {
+                      if (noAcc) return needAcc
+                      JarvisAccess.inst?.scroll(true); return t("ठीक है", "Done")
+                  }
+                  if (has(s, "scroll up", "ऊपर स्क्रॉल", "स्क्रॉल अप")) {
+                      if (noAcc) return needAcc
+                      JarvisAccess.inst?.scroll(false); return t("ठीक है", "Done")
+                  }
+
+                  if (has(s, "volume", "वॉल्यूम", "आवाज")) {
+                      val up = has(s, "up", "increase", "बढ़ा", "ज्यादा", "ज़्यादा", "badha")
+                      val down = has(s, "down", "decrease", "कम", "घटा")
+                      if (up || down) { Actions.volume(ctx, up); return t("ठीक है", "Done") }
+                  }
+
+                  if (has(s, "uninstall", "delete app", "अनइंस्टॉल", "हटाओ", "डिलीट")) {
+                      if (noAcc) return needAcc
+                      val app = appName(s)
+                      return if (Actions.uninstall(ctx, app)) t("$app हटा रहा हूँ", "Uninstalling $app")
+                      else t("ऐप नहीं मिला", "App not found")
+                  }
+
+                  if (has(s, "call", "कॉल", "फोन करो")) {
+                      val name = afterWords(s, "call", "कॉल", "करो", "to", "को", "phone", "फोन", "सिरी", "siri", "please")
+                      return if (Actions.call(ctx, name)) t("$name को कॉल कर रहा हूँ", "Calling $name")
+                      else t("कॉन्टैक्ट नहीं मिला", "Contact not found")
+                  }
+
+                  if (has(s, "youtube", "यूट्यूब", "यू ट्यूब")) {
+                      val n = when {
+                          has(s, "third", "3rd", "तीसरा", "तीसरी") || "3" in tokens -> 3
+                          has(s, "second", "2nd", "दूसरा", "दूसरी") || "2" in tokens -> 2
+                          has(s, "first", "1st", "पहला", "पहली", "पहले", "play", "प्ले", "चलाओ") || "1" in tokens -> 1
+                          else -> 0
+                      }
+                      val q = tokens.filter { it !in ytStop }.joinToString(" ")
+                      if (q.isBlank()) {
+                          Actions.openApp(ctx, "youtube")
+                          return t("यूट्यूब खोल दिया", "Opened YouTube")
+                      }
+                      if (n > 0 && noAcc) return needAcc
+                      Actions.youtube(ctx, q, n)
+                      return t("यूट्यूब पर $q", "Searching YouTube for $q")
+                  }
+
+                  if (s.startsWith("type ") || s.startsWith("टाइप") || s.startsWith("लिखो") || s.startsWith("write ")) {
+                      if (noAcc) return needAcc
+                      val text = raw.trim().split(" ").drop(1).joinToString(" ")
+                      JarvisAccess.inst?.typeText(text)
+                      return t("लिख दिया", "Typed")
+                  }
+
+                  if (s.startsWith("click ") || s.startsWith("tap ") || s.startsWith("क्लिक") || s.startsWith("दबाओ")) {
+                      if (noAcc) return needAcc
+                      val lbl = raw.trim().split(" ").drop(1).joinToString(" ")
+                      val ok = JarvisAccess.inst?.clickText(lbl) == true
+                      return if (ok) done else t("बटन नहीं मिला", "Could not find it")
+                  }
+
+                  if (has(s, "open", "launch", "खोल", "ओपन")) {
+                      val app = appName(s)
+                      if (app.isBlank()) return t("कौन सा ऐप?", "Which app?")
+                      if (Actions.openApp(ctx, app)) return t("$app खोल रहा हूँ", "Opening $app")
+                      return if (key(ctx).isNotBlank()) ai(ctx, raw, hi) else t("ऐप नहीं मिला", "App not found")
+                  }
+
+                  val c = Calendar.getInstance()
+                  if (has(s, "time", "समय", "टाइम", "बजे")) {
+                      val h12 = if (c.get(Calendar.HOUR) == 0) 12 else c.get(Calendar.HOUR)
+                      val m = c.get(Calendar.MINUTE)
+                      val ap = if (c.get(Calendar.AM_PM) == Calendar.AM) "AM" else "PM"
+                      return t("अभी $h12 बजकर $m मिनट हुए हैं", "It is $h12:" + m.toString().padStart(2, '0') + " $ap")
+                  }
+                  if (has(s, "date", "तारीख", "day", "दिन", "आज")) {
+                      val dEn = arrayOf("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+                      val dHi = arrayOf("रविवार", "सोमवार", "मंगलवार", "बुधवार", "गुरुवार", "शुक्रवार", "शनिवार")
+                      val mEn = arrayOf("January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December")
+                      val mHi = arrayOf("जनवरी", "फ़रवरी", "मार्च", "अप्रैल", "मई", "जून", "जुलाई", "अगस्त", "सितंबर", "अक्टूबर", "नवंबर", "दिसंबर")
+                      val wd = c.get(Calendar.DAY_OF_WEEK) - 1
+                      val d = c.get(Calendar.DAY_OF_MONTH)
+                      val mo = c.get(Calendar.MONTH)
+                      val y = c.get(Calendar.YEAR)
+                      return t("आज ${dHi[wd]} है, $d ${mHi[mo]} $y", "Today is ${dEn[wd]}, $d ${mEn[mo]} $y")
+                  }
+
+                  return ai(ctx, raw, hi)
+              }
+
+              private fun ai(ctx: Context, raw: String, hi: Boolean): String {
+                  val apiKey = key(ctx)
+                  if (apiKey.isBlank()) {
+                      return if (hi) "ये मुझे समझ नहीं आया। ऐप में Gemini key डालिए, तो मैं और काम कर पाऊँगा।"
+                      else "I didn't get that. Add a Gemini key in the app for smarter commands."
+                  }
+                  try {
+                      val j = Gemini.ask(apiKey, SYS, raw)
+                      val acts = j.optJSONArray("actions") ?: JSONArray()
+                      var say = j.optString("say", "")
+                      for (i in 0 until acts.length()) {
+                          val a = acts.getJSONObject(i)
+                          val t = a.optString("t")
+                          if (t == "agent") {
+                              say = Agent.run(ctx, a.optString("a"), hi)
+                          } else {
+                              Actions.dispatch(ctx, t, a.optString("a"), a.optString("b"))
+                          }
+                          Thread.sleep(700)
+                      }
+                      return say
+                  } catch (e: Exception) {
+                      return if (hi) "इंटरनेट या Gemini में दिक्कत है" else "Internet or Gemini problem: " + e.message
+                  }
+              }
+          }
+          JARVIS_EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'JARVIS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="acc_desc">Lets Jarvis tap, type and scroll in apps when you give a voice command.</string>
+          </resources>
+          JARVIS_EOF
+          mkdir -p app/src/main/res/xml
+          cat > app/src/main/res/xml/accessibility_config.xml <<'JARVIS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagIncludeNotImportantViews|flagReportViewIds"
+              android:canRetrieveWindowContent="true"
+              android:canPerformGestures="true"
+              android:notificationTimeout="100"
+              android:description="@string/acc_desc" />
+          JARVIS_EOF
+          cat > build.gradle.kts <<'JARVIS_EOF'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          JARVIS_EOF
+          cat > gradle.properties <<'JARVIS_EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          kotlin.code.style=official
+          JARVIS_EOF
+          cat > settings.gradle.kts <<'JARVIS_EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "Jarvis"
+          include(":app")
+          JARVIS_EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
